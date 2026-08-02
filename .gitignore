@@ -1,0 +1,60 @@
+# ------------------------------------------------------------
+# Vitis / Vivado generated folders
+# ------------------------------------------------------------
+.cache/
+.Xil/
+.ip/
+.vitis/
+.vivado/
+.ip_user_files/
+.sim/
+.syn/
+.impl/
+.runs/
+.gen/
+xsim.dir/
+
+# HLS generated run-output folders (component-named subfolders
+# created by v++/vitis_hls, e.g. Algorithmic_Style_Core/Algorithmic_Style_Core/)
+*/Algorithmic_Style_Core/
+*/Pipelined_Style_Core/
+**/hls/
+
+# Vitis Unified IDE workspace state (local to each machine/install --
+# regenerates automatically when the folder is opened as a workspace)
+_ide/
+
+# ------------------------------------------------------------
+# Vitis / Vivado logs and runtime files
+# ------------------------------------------------------------
+*.log
+*.jou
+*.str
+*.wdb
+*.wcfg
+dfx_runtime.txt
+compile_commands.json
+*.idx
+.vitisWorkspace.json
+
+# ------------------------------------------------------------
+# Backups / old files (we keep exactly one current copy in git)
+# ------------------------------------------------------------
+Backups/
+Legacy Testbenches/
+Image_simulation_legacy/
+
+# ------------------------------------------------------------
+# Compiled binaries / objects (not the benchmark test binaries,
+# which are intentionally tracked under Benchmarks/)
+# ------------------------------------------------------------
+*.exe
+*.o
+*.obj
+
+# ------------------------------------------------------------
+# OS / IDE junk
+# ------------------------------------------------------------
+.DS_Store
+Thumbs.db
+.vscode/
