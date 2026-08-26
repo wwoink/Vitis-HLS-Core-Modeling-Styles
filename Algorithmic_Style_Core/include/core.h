@@ -7,11 +7,20 @@
 // =======================================================
 // Global memory configuration
 // =======================================================
-#define RAM_SIZE 33554432 
+// On-chip BRAM experiment: the memory must actually FIT in on-chip BRAM, so
+// RAM_SIZE is sized in words to a small window (not the old 128 MB, which could
+// only ever be external DRAM). 1 MiB comfortably holds the rv32ui benchmarks
+// plus stack. Bump this if a larger program overflows; it maps to BRAM/URAM.
+#define RAM_SIZE (1u << 16)   // 65536 words = 256 KB -- matches the pipelined
+                              // core and the Ibex SoC, so the three-way
+                              // comparison uses the same memory. 1 MiB needed
+                              // 512 BRAM36 for imem+dmem; xcku5p has 480.
 
 // RISC-V Default Memory Map
 #define DRAM_BASE 0x80000000
-#define DMEM_STACK_TOP 0x87FFFFFF
+// Stack starts at the very top of the on-chip window and grows down toward the
+// loaded image at the bottom. Kept in range so a folded index never goes OOB.
+#define DMEM_STACK_TOP (DRAM_BASE + (RAM_SIZE << 2) - 16)
 
 // =======================================================
 // Global ELF / memory configuration variables

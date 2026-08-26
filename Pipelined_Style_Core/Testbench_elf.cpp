@@ -38,6 +38,17 @@ extern ap_uint<32> ENTRY_PC;
 extern ap_uint<32> DTB_ADDR;
 extern bool CORE_DEBUG;
 
+// Instructions retired arrives through the instret_output port below, not from
+// the core's csr_minstret global. Globals live inside the RTL and are not
+// written back to the C testbench, so reading the global gives 0 under
+// co-simulation; only interface outputs cross that boundary. Cycle counts must
+// come from the RTL run, so the instruction count has to come from it too.
+//
+// One iteration of this core's loop is one modeled *cycle*, which retires an
+// instruction only when no stall or flush occurs, whereas one iteration of the
+// algorithmic core is one *instruction*. Cycles alone are not comparable
+// between the two designs; cycles per retired instruction is.
+
 extern void riscv_init();
 
 extern void riscv_step(
@@ -45,13 +56,15 @@ extern void riscv_step(
     volatile uint32_t* dmem,
     int max_cycles,
     int* cycles_output,
+    int* instret_output,
+    volatile ap_uint<1>* core_active,
     ap_uint<32> entry_pc,
     ap_uint<32> dtb_addr,
     ap_uint<1> start
 );
 
 int main(int argc, char* argv[]) {
-    const char* elf_filename = "median.riscv";
+    const char* elf_filename = "towers.riscv"; // rv32ui-p-add
     if (argc > 1) {
         elf_filename = argv[1];
     }
@@ -102,6 +115,10 @@ int main(int argc, char* argv[]) {
 #endif
 
     int cycles_output = 0;
+    int instret_output = 0;
+    // Hardware-only pin: gates the external RTL cycle counter on the FPGA.
+    // Meaningless in C-sim/co-sim, which have no real-cycle reference.
+    ap_uint<1> core_active = 0;
     ap_uint<1> start = 1;
 
     std::cout << "[TESTBENCH] Starting simulation for at most "
@@ -112,6 +129,8 @@ int main(int argc, char* argv[]) {
         reinterpret_cast<volatile uint32_t*>(dmem),
         MAX_CYCLES,
         &cycles_output,
+        &instret_output,
+        &core_active,
         ENTRY_PC,
         DTB_ADDR,
         start
@@ -121,6 +140,17 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[TESTBENCH] Core returned after "
               << cycles_output << " cycles.\n";
+
+    // Modeled cycles per retired instruction. Multiply by the synthesized II
+    // to get hardware cycles per instruction, which is the only figure directly
+    // comparable against the algorithmic core.
+    const uint64_t retired = (uint64_t)(unsigned)instret_output;
+    std::cout << "[TESTBENCH] Instructions retired: " << retired << "\n";
+    if (retired > 0) {
+        std::cout << "[TESTBENCH] Modeled cycles per instruction: "
+                  << ((double)cycles_output / (double)retired) << "\n";
+    }
+
     std::cout << "[TESTBENCH] tohost = 0x"
               << std::hex << tohost << std::dec << "\n";
 

@@ -20,7 +20,7 @@ bool CORE_DEBUG = true;
 // ------------------------------------------------------------
 // If false, the M-extension logic is completely pruned during synthesis.
 const bool ENABLE_M_EXTENSION = false;
-const bool ENABLE_A_EXTENSION = true; // Toggle for Atomics
+const bool ENABLE_A_EXTENSION = false; // Toggle for Atomics
 
 #define ENABLE_FORWARDING 1
 #define EXIT_ON_TRAP 0
@@ -126,6 +126,17 @@ bool is_finished = false;
 ap_uint<32> lr_addr = 0;
 bool lr_valid = false;
 
+// --- Deferred HTIF acknowledge ---
+// A store to <tohost> used to write <fromhost> in the same memory-stage
+// invocation. Those two stores are not mutually exclusive, so they cannot share
+// the single dmem port and the acknowledge claimed a state of its own, holding
+// run_memory_stage at 3 states (and, because II == D for this loop, holding the
+// whole loop at II=5). Recording the request here and servicing it on a later
+// invocation that performs no data access makes the two stores exclusive, so
+// they can share one port slot. The guest polls <fromhost> in a loop, so an
+// acknowledge that lands a cycle or two later is not observable.
+bool htif_ack_pending = false;
+
 // --- CSRs ---
 ap_uint<32> csr_mtvec = 0;
 ap_uint<32> csr_mepc = 0;
@@ -193,6 +204,8 @@ void riscv_init() {
     // Reset Atomic State
     lr_valid = false;
     lr_addr = 0;
+
+    htif_ack_pending = false;
 }
 
 // ------------------------------------------------------------
@@ -303,7 +316,10 @@ void csr_write(unsigned addr, ap_uint<32> val) {
 // Stage: Fetch
 // ------------------------------------------------------------
 FetchOut fetch(volatile uint32_t* imem, ap_uint<32> fetch_pc) {
-    #pragma HLS INLINE off
+    // Inlined with the other stages. As separate RTL modules these stages had
+    // registered boundaries whose depth propagated into the loop; dissolving
+    // all four together takes II from 3 to 2. No stage does it alone.
+    #pragma HLS INLINE
     FetchOut f;
     
     unsigned im_idx = addr_to_idx((unsigned)fetch_pc);
@@ -331,7 +347,7 @@ FetchOut fetch(volatile uint32_t* imem, ap_uint<32> fetch_pc) {
 // Stage: Decode
 // ------------------------------------------------------------
 DecodeOut decode(const FetchOut& f) {
-    #pragma HLS INLINE off
+    #pragma HLS INLINE
     DecodeOut d;
     ap_uint<32> instr = f.instr;
 
@@ -728,7 +744,7 @@ ExecOut execute(const DecodeOut& d) {
 // ------------------------------------------------------------
 // Stage: Memory
 // ------------------------------------------------------------
-MemOut memory(volatile uint32_t* dmem, const ExecOut& e) {
+MemOut memory(uint32_t* dmem, const ExecOut& e) {
     #pragma HLS INLINE
     MemOut m;
     m.is_trap = e.is_trap;
@@ -756,7 +772,12 @@ MemOut memory(volatile uint32_t* dmem, const ExecOut& e) {
     // =============================================================
     // ATOMIC MEMORY OPERATIONS (A-EXTENSION)
     // =============================================================
-    if (e.is_atomic) {
+    // Gate on the compile-time constant as well as the runtime flag. e.is_atomic
+    // arrives as a struct field through the EX/MEM register, so with the constant
+    // alone Vitis cannot fold this block away across the run_memory_stage module
+    // boundary -- the AMO read (:766) and write (:812) stayed in the schedule and
+    // held the stage at II=3 even with ENABLE_A_EXTENSION false.
+    if (ENABLE_A_EXTENSION && e.is_atomic) {
         #ifndef __SYNTHESIS__
         if (d_idx >= RAM_SIZE) { 
             m.value = 0; // Fault
@@ -822,11 +843,12 @@ MemOut memory(volatile uint32_t* dmem, const ExecOut& e) {
         // MMIO READ: UART
         // ----------------------------------------------------------------
         if ((ea_u & 0xFFFFF000) == 0x10000000) {
-            #ifdef __SYNTHESIS__
-                m.value = (ap_int<32>)dmem[d_idx]; // Read from real UART via AXI
-            #else
-                m.value = 0x60; // Sim: always "TX Ready"
-            #endif
+            // No UART is mapped in the on-chip build. Reading dmem here would
+            // be a real BRAM access at addr_to_idx(0x10000000) = 0x4000000,
+            // far outside a 64K-word memory, so the address bus would truncate
+            // and silently alias into the program image. Report TX-ready so a
+            // polling program still makes progress.
+            m.value = 0x60;
             m.reg_write = true;
             return m;
         }
@@ -900,14 +922,13 @@ MemOut memory(volatile uint32_t* dmem, const ExecOut& e) {
         // MMIO: UART Write
         // ----------------------------------------------------------------
         if ((ea_u & 0xFFFFF000) == 0x10000000) { 
-            #ifdef __SYNTHESIS__
-                // Hardware: Direct word write to UART via AXI (no read-modify-write!)
-                dmem[d_idx] = (uint32_t)(ap_uint<32>)e.store_val;
-            #else
+            // Discarded in hardware: no UART is mapped, and writing dmem here
+            // would alias outside the 64K-word memory (see the load path).
+            #ifndef __SYNTHESIS__
                 // Simulation: Print character
                 if ((ea_u & 0xFF) == 0x00) {
                     char c = (char)(e.store_val & 0xFF);
-                    std::cout << c << std::flush; 
+                    std::cout << c << std::flush;
                 }
             #endif
             m.reg_write = false; 
@@ -993,23 +1014,18 @@ MemOut memory(volatile uint32_t* dmem, const ExecOut& e) {
             // be synthesized for RTL co-simulation, so it is not hidden by
             // __SYNTHESIS__.
 #if ENABLE_HTIF_EMULATION
+            // Record the request only. The <fromhost> store is issued later,
+            // on an invocation that touches no data memory, so that it never
+            // competes with this store for the dmem port.
             if (ea_u == 0x80001000 &&
                 (((ap_uint<32>)e.store_val & 1) == 0)) {
 
-                const unsigned fromhost_idx = addr_to_idx(0x80001040);
-
-#ifndef __SYNTHESIS__
-                if (fromhost_idx < RAM_SIZE) {
-                    dmem[fromhost_idx] = 1;
-                }
-#else
-                dmem[fromhost_idx] = 1;
-#endif
+                htif_ack_pending = true;
 
                 if (CORE_DEBUG) {
                     std::cout << "[HTIF] Request 0x"
                               << std::hex << (unsigned)(ap_uint<32>)e.store_val
-                              << " acknowledged through fromhost"
+                              << " recorded; fromhost acknowledge deferred"
                               << std::dec << "\n";
                 }
             }
@@ -1019,6 +1035,31 @@ MemOut memory(volatile uint32_t* dmem, const ExecOut& e) {
             if(CORE_DEBUG) std::cout << "[MEM] Stored 0x" << std::hex << (int)e.store_val << " to 0x" << ea_u << std::dec << "\n";
         }
     }
+#if ENABLE_HTIF_EMULATION
+    // =============================================================
+    // DEFERRED HTIF ACKNOWLEDGE
+    // =============================================================
+    // Reached only when this instruction performs no atomic, load, or store,
+    // which is the majority of instructions and, crucially, includes the branch
+    // in the guest's fromhost polling loop. Being in a branch that excludes the
+    // data store above lets both writes bind to the same dmem port access.
+    else if (htif_ack_pending) {
+        const unsigned fromhost_idx = addr_to_idx(0x80001040);
+
+#ifndef __SYNTHESIS__
+        if (fromhost_idx < RAM_SIZE) {
+            dmem[fromhost_idx] = 1;
+        }
+#else
+        dmem[fromhost_idx] = 1;
+#endif
+        htif_ack_pending = false;
+
+        if (CORE_DEBUG) {
+            std::cout << "[HTIF] Deferred fromhost acknowledge issued\n";
+        }
+    }
+#endif
     return m;
 }
 
@@ -1026,7 +1067,7 @@ MemOut memory(volatile uint32_t* dmem, const ExecOut& e) {
 // Stage: Writeback
 // ------------------------------------------------------------
 void writeback(const MemOut& m) {
-    #pragma HLS INLINE off
+    #pragma HLS INLINE
     if (m.reg_write && m.rd != 0 && !m.is_trap) {
         regfile[m.rd] = m.value;
         if(CORE_DEBUG) std::cout << "[WB] x" << (int)m.rd << " <= 0x" << std::hex << (int)m.value << std::dec << "\n";
@@ -1211,11 +1252,33 @@ static IFIDReg run_fetch_stage(volatile uint32_t* imem, ap_uint<32> fetch_pc) {
     return out;
 }
 
-static IDEXReg run_decode_stage(const IFIDReg& if_id) {
+static IDEXReg run_decode_stage(const IFIDReg& if_id, const MEMWBReg& mem_wb) {
     IDEXReg out = make_idex_bubble();
     if (if_id.valid) {
         out.valid = true;
         out.data = decode(if_id.data);
+
+        // WB->ID bypass.
+        //
+        // writeback() used to run before this stage, so decode() observed the
+        // committed register file and picked up the retiring instruction's
+        // result implicitly. That statement order is a write-then-read (RAW)
+        // dependency on regfile that exists only because C is sequential; it
+        // forced writeback into an FSM state of its own ahead of every other
+        // stage. Real RTL has no such ordering: ID reads the old register file
+        // and a bypass mux supplies the WB result in the same cycle.
+        //
+        // writeback() now runs after this stage, making the regfile access a
+        // read-then-write (WAR), which hardware completes in one cycle. This
+        // bypass restores the value decode() would otherwise have missed.
+        if (can_forward_from_memwb(mem_wb)) {
+            if (out.data.rs1 != 0 && out.data.rs1 == mem_wb.data.rd) {
+                out.data.rs1_val = mem_wb.data.value;
+            }
+            if (out.data.rs2 != 0 && out.data.rs2 == mem_wb.data.rd) {
+                out.data.rs2_val = mem_wb.data.value;
+            }
+        }
     }
     return out;
 }
@@ -1223,6 +1286,7 @@ static IDEXReg run_decode_stage(const IFIDReg& if_id) {
 static EXMEMReg run_execute_stage(const IDEXReg& id_ex,
                                   const EXMEMReg& ex_mem,
                                   const MEMWBReg& mem_wb) {
+    #pragma HLS INLINE
     EXMEMReg out = make_exmem_bubble();
 
     if (id_ex.valid) {
@@ -1255,7 +1319,14 @@ static EXMEMReg run_execute_stage(const IDEXReg& id_ex,
     return out;
 }
 
-static MEMWBReg run_memory_stage(volatile uint32_t* dmem, const EXMEMReg& ex_mem) {
+static MEMWBReg run_memory_stage(uint32_t* dmem, const EXMEMReg& ex_mem) {
+    // Dissolve the module boundary. As a separate RTL module this stage had
+    // registered inputs and outputs, and its depth of 2 propagated straight
+    // into the loop -- with II == D, every cycle of stage depth cost a cycle of
+    // initiation interval. Inlining lets the scheduler place the memory logic
+    // inside the loop's existing states: II 4 -> 3, and for the first time
+    // II (3) < D (4), meaning iterations finally overlap.
+    #pragma HLS INLINE
     MEMWBReg out = make_memwb_bubble();
     if (ex_mem.valid) {
         out.valid = true;
@@ -1421,30 +1492,67 @@ static bool decode_has_hazard(const IFIDReg& if_id,
 // Top-Level Step Function
 // ------------------------------------------------------------
 void riscv_step(volatile uint32_t* imem, volatile uint32_t* dmem,
-                int max_cycles, int* cycles_output,
+                int max_cycles, int* cycles_output, int* instret_output,
+                volatile ap_uint<1>* core_active,
                 ap_uint<32> entry_pc, ap_uint<32> dtb_addr, ap_uint<1> start) {
     // EXPERIMENT: on-chip fixed-latency memory (Comet-style) instead of DRAM.
     // ap_memory gives a BRAM-style port (~1-2 cycle deterministic access), so
     // the pipeline body has no variable m_axi latency -- the thing that forced
     // II=169. No cache is present in this core (direct imem/dmem access).
     #pragma HLS INTERFACE ap_memory port=imem depth=RAM_SIZE
+    // EXPERIMENT 2 (tried, no effect -- kept as a documented negative result):
+    //   storage_type=ram_t2p left run_memory_stage at latency 2 / II 3 and the
+    //   loop at II 5, and Vitis generated no second port. The memory stage's
+    //   three states are an ordered chain, not a port conflict: the RMW read
+    //   (:944) must precede the RMW write (:958), and the second store (:1006
+    //   HTIF, :812 AMO) cannot be hoisted above it because d_idx and
+    //   fromhost_idx are not provably disjoint. Extra ports relieve resource
+    //   contention; this is a dependency, so ports cannot help.
     #pragma HLS INTERFACE ap_memory port=dmem depth=RAM_SIZE
     #pragma HLS INTERFACE s_axilite port=max_cycles bundle=control
     #pragma HLS INTERFACE s_axilite port=cycles_output bundle=control
+    // Instructions retired, exposed as a port rather than read from the global
+    // csr_minstret. Globals live inside the RTL and are not written back to the
+    // C testbench, so in co-simulation the global reads 0; only interface
+    // outputs cross that boundary. Cycles must come from the RTL simulation, so
+    // the instruction count has to come from the same run to be paired with it.
+    #pragma HLS INTERFACE s_axilite port=instret_output bundle=control
     #pragma HLS INTERFACE s_axilite port=entry_pc bundle=control
     #pragma HLS INTERFACE s_axilite port=dtb_addr bundle=control
     #pragma HLS INTERFACE s_axilite port=return bundle=control
     #pragma HLS INTERFACE ap_none port=start
-    #pragma HLS BIND_STORAGE variable=regfile type=ram_2p impl=lutram
+    // 'core_active' is a dedicated output pin, held high for the whole run so an
+    // external free-running counter can measure TRUE RTL clock cycles. This is
+    // the only way to get a real CoreMark score: cycles_output counts modeled
+    // pipeline ticks (1 per INSTRUCTION_LOOP iteration), and C-simulation and
+    // co-simulation have no real-cycle reference to fall back on -- the number
+    // has to come from hardware. No effect in C-simulation. See
+    // hw/cycle_counter.v for the counter that consumes this signal, and
+    // hw/README.md for the block-design wiring.
+    #pragma HLS INTERFACE ap_none port=core_active
+    // Register file as flip-flops instead of a 2-port RAM. A ram_2p has only
+    // 1 read + 1 write port, forcing decode's two operand reads (rs1, rs2) and
+    // writeback's write to serialize across cycles -- resource contention, not a
+    // data dependency. Full partition makes every register its own FF, giving
+    // unlimited concurrent reads/writes so those accesses (and thus the stages)
+    // can overlap in a single cycle.
+    #pragma HLS ARRAY_PARTITION variable=regfile type=complete dim=1
+
+    // Idle until the run actually starts; keep the activity pin low so the
+    // external counter does not accumulate during the wait.
+    *core_active = 0;
 
     WAIT_FOR_START: while (!start) {
         #pragma HLS PIPELINE II=1
     }
 
+    // Core is now executing -- gate the external cycle counter on.
+    *core_active = 1;
+
     #ifdef __SYNTHESIS__
         pc = entry_pc;
         for (int i = 0; i < 32; i++) regfile[i] = 0;
-        regfile[2]  = entry_pc + 0x4000000;
+        regfile[2]  = entry_pc + 0x3FFFC;   // stack top within the 256 KB on-chip region
         regfile[10] = 0;
         regfile[11] = dtb_addr;
 
@@ -1465,6 +1573,7 @@ void riscv_step(volatile uint32_t* imem, volatile uint32_t* dmem,
         csr_satp = 0;
         lr_valid = false;
         lr_addr = 0;
+        htif_ack_pending = false;
     #endif
 
     is_finished = false;
@@ -1482,29 +1591,39 @@ void riscv_step(volatile uint32_t* imem, volatile uint32_t* dmem,
         // reach a low II (limited by the pc/regfile recurrences), unlike the
         // DRAM+cache core where the m_axi miss latency forced II=169.
         #pragma HLS PIPELINE
-        csr_mcycle++;
+        // csr_mcycle++ has moved to the end of the body. Incrementing here made
+        // every downstream reader of csr_mcycle -- the mtime MMIO in the memory
+        // stage and the mcycle/cycle CSRs in execute -- wait on the increment,
+        // a write-then-read forced purely by statement order. It cost a whole
+        // FSM state (ST_1, delay 1.08ns of a 3.65ns budget). The stages now see
+        // the count as of the start of the modeled cycle.
 
         // =====================================================
-        // 1. WRITEBACK: commit oldest instruction
+        // 1. COMPUTE NEXT PIPELINE REGISTERS FROM OLD ONES
         // =====================================================
+        // EXPERIMENT: strip volatile from the data-memory accesses. volatile
+        // forces the scheduler to preserve the exact program order of every
+        // access, which is the leading explanation for both the read-store-store
+        // chain that holds this stage at II=3 and for Vitis refusing to build a
+        // second port under storage_type=ram_t2p. The top-level parameter keeps
+        // its volatile qualifier so the testbench's extern declaration, shared
+        // with onchip_core.cpp, still matches.
+        MEMWBReg next_mem_wb = run_memory_stage(const_cast<uint32_t*>(dmem), ex_mem);
+        EXMEMReg next_ex_mem = run_execute_stage(id_ex, ex_mem, mem_wb);
+        IDEXReg  next_id_ex  = run_decode_stage(if_id, mem_wb);
+        IFIDReg  next_if_id  = run_fetch_stage(imem, pc);
+
+        // =====================================================
+        // 2. WRITEBACK: commit oldest instruction
+        // =====================================================
+        // Deliberately placed after the stages above. When this ran first it
+        // owned an FSM state by itself, because decode() read the register file
+        // it writes. With the WB->ID bypass in run_decode_stage() the ordering
+        // is now read-then-write, which costs no extra state.
         if (mem_wb.valid) {
             writeback(mem_wb.data);
             csr_minstret++;
         }
-
-        // =====================================================
-        // 2. COMPUTE NEXT PIPELINE REGISTERS FROM OLD ONES
-        // =====================================================
-        // EXPERIMENT (reorder study): these four stage functions are mutually
-        // data-independent -- each reads the PREVIOUS cycle's pipeline registers
-        // and produces the next. Their textual order is reversed here vs
-        // onchip_core.cpp (fetch->decode->execute->memory). If HLS schedules on
-        // the dependency graph rather than source order, synthesis (II, latency,
-        // resources) should be identical to the original ordering.
-        IFIDReg  next_if_id  = run_fetch_stage(imem, pc);
-        IDEXReg  next_id_ex  = run_decode_stage(if_id);
-        EXMEMReg next_ex_mem = run_execute_stage(id_ex, ex_mem, mem_wb);
-        MEMWBReg next_mem_wb = run_memory_stage(dmem, ex_mem);
 
         // Default next PC
         ap_uint<32> next_pc = pc + 4;
@@ -1561,6 +1680,11 @@ void riscv_step(volatile uint32_t* imem, volatile uint32_t* dmem,
 
         pc = next_pc;
 
+        // Advance the cycle counter last, so it does not serialize ahead of the
+        // stages that read it. Placed before the exit check below so the
+        // max_cycles bound still counts this iteration.
+        csr_mcycle++;
+
         // =====================================================
         // 5. EXIT CHECK
         // =====================================================
@@ -1573,7 +1697,11 @@ void riscv_step(volatile uint32_t* imem, volatile uint32_t* dmem,
         if (is_finished ||
             trap_exit ||
             (max_cycles > 0 && (int)(ap_uint<32>)csr_mcycle >= max_cycles)) {
-            *cycles_output = (int)(ap_uint<32>)csr_mcycle;
+            *cycles_output  = (int)(ap_uint<32>)csr_mcycle;
+            *instret_output = (int)(ap_uint<32>)csr_minstret;
+            // Run complete: drop the activity pin so the external counter
+            // freezes on the final true RTL cycle count.
+            *core_active = 0;
             return;
         }
     }
