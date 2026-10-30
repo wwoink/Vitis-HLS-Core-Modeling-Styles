@@ -1,22 +1,98 @@
-# Vitis_Core_Repo
+# Vitis HLS core modeling styles
 
-RISC-V core implementations (algorithmic and pipelined) built for Xilinx Vitis HLS, along with the RISC-V benchmark suite used to validate them.
+RV32I soft processor cores written for Xilinx Vitis HLS, built from the same ISA
+and measured on the same board, differing in **how the hardware is described in
+C++**:
+
+- **Algorithmic style** — a behavioural interpreter. One instruction per loop
+  iteration, no explicit pipeline; the scheduler is left to find overlap.
+- **Pipelined style** — explicit architectural state. The pipeline registers are
+  declared as variables that persist across iterations, so the loop body *is* one
+  modeled processor cycle and the scheduler is asked only to meet `II = 1`.
+
+The claim the paper makes is that the second style is worth the effort, and the
+evidence is that the pipelined core beats a hand-written RTL reference
+(lowRISC Ibex) on the same FPGA, with the same binaries, measured by the same
+counter — on time at comparable area, and in its area-optimized configuration on
+both at once. [`RESULTS.md`](RESULTS.md) has the measured numbers;
+[`MANIFEST.md`](MANIFEST.md) records exactly what is in this repository and what
+was deliberately left out.
 
 ## Repository Layout
 
-- `Algorithmic_Style_Core/` — non-pipelined, behavioral RV32I core (see paper Section IV).
-- `Pipelined_Style_Core/` — explicit-state, structurally pipelined RV32I core (see paper Section V).
-- `Pipelined_Style_Core/hw/` — the KCU116 FPGA flow: the block-design script, the
-  `ap_memory`-to-BRAM glue, the cycle counter and the pin constraints. One script
-  builds either core; they present the same top-level interface.
-- `Benchmarks/` — RISC-V test and benchmark binaries, used as C-sim and cosim
-  inputs and loaded onto the FPGA over JTAG.
+| Path | What it is |
+|---|---|
+| `Pipelined_Cycle_Optimized/` | Pipelined style, **cycle-optimized** configuration (paper Section V). |
+| `Pipelined_Area_Optimized/` | Pipelined style, **area-optimized** configuration — the final iteration (paper Section V and the area section). |
+| `Algorithmic_Style_Core/` | The behavioural core (paper Section IV). |
+| `Ibex_Reference/` | The KCU116 SoC built around lowRISC Ibex, the RTL baseline. The Ibex core itself is **not vendored** — it is pinned by commit and cloned (see that folder's README). |
+| `hw/` | The KCU116 FPGA flow for all three HLS cores: block design, one `ap_memory`-to-BRAM glue per data-memory shape, the hardware cycle counter, pin constraints. |
+| `Benchmarks/` | RISC-V ISA tests, the eight relinked benchmarks, CoreMark, and two directed tests. |
+| `Generality/` | The two non-processor designs that test whether the method generalises: **AES-128** (ECB and CBC) and **RSA** modular exponentiation, each written both ways. See that folder's README — one is a win, one is a loss, and both are reported. |
+| `RESULTS.md` | Measured results: cycles, CPI, area, F<sub>max</sub>, CoreMark. |
+| `RESULTS_ARCHIVE.md` | Superseded measurements from the earlier AXI/DRAM back ends, kept for the design progression. |
 
-Both cores use **256 KB of on-chip memory** (65536 words) with single-cycle
-access and no caches, and are built for `xcku5p-ffvb676-2-e` at 100 MHz. Earlier
-AXI/DRAM back ends have been removed; see [`RESULTS_ARCHIVE.md`](RESULTS_ARCHIVE.md)
-for their measurements.
+Every core runs **byte-identical binaries** out of **256 KB of single-cycle
+on-chip memory with no caches**, on an AMD KCU116 (`xcku5p-ffvb676-2-e`), and is
+measured by **the same cycle-counter module** gated over the same region: first
+instruction fetch through the HTIF `tohost` write.
 
+One loop iteration of any of these cores is **one modeled processor cycle**, so
+the synthesised II is real FPGA clocks per modeled cycle, and `II = 1` is what
+makes the modeled CPI the true CPI.
+
+## The two pipelined configurations
+
+Both reach `II = 1`, and the paper reports both. They differ in **where branches
+resolve**, and everything else follows from that.
+
+| | cycle-optimized | **area-optimized** |
+|---|---|---|
+| Folder | `Pipelined_Cycle_Optimized/` | `Pipelined_Area_Optimized/` |
+| Branches resolve in | decode | **execute** |
+| Data memory | four byte-wide `ap_memory` ports sharing one word index | **one 36-bit port**, top 4 bits the byte-write strobe |
+| Register file | 32 partitioned flip-flop registers | **two mirrored LUT-RAMs** |
+| LUT / FF | 5,702 / 3,004 | **1,980 / 1,595** |
+| F<sub>max</sub> | 226 MHz | **250 MHz** |
+| Taken-branch penalty | 1 instruction | 2 instructions |
+| dhrystone CPI | **1.274** | 1.432 |
+| Core ID | `0xC0DE0003` | `0xC0DE000B` |
+| BRAM glue | `hls_bram_glue_lanes.v` | `hls_bram_glue_strb.v` |
+
+**Resolving branches in execute is what made the rest possible.** In the
+cycle-optimized core, decode needs its operands in the same cycle, which puts
+`if_id → decode → branch compare → next_pc → pc` in the loop-carried path. The
+only way to hold `II = 1` under that constraint was to remove the *other* thing
+in the path — the read-modify-write a sub-word store needs — by splitting the
+data memory into four byte lanes so a store asserts only the lanes it writes.
+
+Moving branch resolution to execute removes the recurrence instead of working
+around it. Decode no longer consumes its operands immediately, so:
+
+- `II = 1` holds with an ordinary **single-port** data memory. The byte-lane
+  trick is no longer needed and is not used in the area-optimized core.
+- A register-file read may cost a cycle, which lets the register file live in
+  **LUT-RAM** instead of 1,024 flip-flops.
+
+Together with a set of area cuts (one shared shifter, one shared ALU, sunk CSRs,
+narrowed counters, a 1-bit trap-target flag) that takes the core from 5,702 LUT
+to 1,980 — **65% smaller, 24 MHz faster** — at the cost of a two-cycle taken
+branch, so CPI rises from 1.274 to 1.432. Which configuration wins on wall-clock
+time depends on the workload, and `RESULTS.md` reports both.
+
+The area-optimized core is **one configurable source**. The switches are in
+`Pipelined_Area_Optimized/src/config.h` and the set that produces the
+published build is in its `hls_config.cfg`; with every switch off, the same
+source reproduces the original verified core.
+
+### The earlier II=2 revision
+
+`Pipelined_Cycle_Optimized/src/pipelined_core_ii2_wordport.cpp` is kept because the
+paper describes the progression. It is the cycle-optimized core before the
+byte-lane split: one 32-bit data port, `II = 2`, core ID `0xC0DE0001`, built with
+`hw/rtl/hls_bram_glue.v`. Its measurements are in `RESULTS_ARCHIVE.md` and are
+not comparable with anything current — different memory back end, different
+benchmark binaries.
 ## Benchmarks
 
 The `Benchmarks/` folder contains the compiled RISC-V binaries used to exercise both cores. These are **not hand-written** — the sources come directly from the official [riscv-software-src/riscv-tests](https://github.com/riscv-software-src/riscv-tests) repository. Nothing in this folder should be taken on faith; anyone can rebuild them from source using the steps below.
@@ -130,20 +206,54 @@ The toolchain, flags and sources are all fixed by the `Makefile`, so a rebuild f
 
 **1. Open the Project**
 
-Launch Vitis HLS / the Vitis Unified IDE and open the component folder you want to work with (`Algorithmic_Style_Core/` or `Pipelined_Style_Core/`) as a component.
+Launch Vitis HLS / the Vitis Unified IDE and open the component folder you want to work with (`Algorithmic_Style_Core/` or `Pipelined_Cycle_Optimized/`) as a component.
 
 **2. Verify Source Files**
 
-In **Sources**, confirm the component's `src/*.cpp` is added. In **Test Bench**, confirm the correct testbench is added — some components have multiple testbench variants (e.g. a batch ELF runner vs. a single hardcoded test); Currently each core should only have 1 testbench. This is for simplicity at the moment.
+In **Sources**, confirm the component's `src/*.cpp` is added. In **Test Bench**, confirm the **matching** testbench is added — and this matters more than it looks:
+
+| Core source | Testbench | Data memory in the signature |
+|---|---|---|
+| `Pipelined_Cycle_Optimized/src/pipelined_core.cpp` | `Testbench_elf_lanes.cpp` | four `volatile uint8_t*` lanes |
+| `Pipelined_Cycle_Optimized/src/pipelined_core_ii2_wordport.cpp` | `Testbench_elf_wordport.cpp` | one `volatile uint32_t*` |
+| `Pipelined_Area_Optimized/src/core.cpp` | `Testbench_elf_strobe.cpp` | one `dmem_strobe_word_t*` |
+| `Algorithmic_Style_Core/src/algorithmic_core.cpp` | `Testbench_elf.cpp` | one `volatile uint32_t*` |
+
+Each configuration presents a different top-level port list, so the testbenches
+are **not interchangeable**. Pair them wrongly and the link fails with an
+undefined `riscv_step` and C simulation never starts. Each component's
+`hls_config.cfg` already names the right one.
+
+The area-optimized component is a **single translation unit**: every header in
+its `src/` is a *section* of `core.cpp`, included once, in order, and they are
+not independent modules. Splitting them into separate translation units would
+break the single definition of the architectural state and stop Vitis inlining
+the stages into the loop body, which is what the `II = 1` schedule depends on.
+Its testbench therefore compiles with `-I ./src` as well as `-I ./include`,
+because it needs `core_types.h` for the strobe word type.
 
 **3. C Simulation Settings**
 
-Both components use `Testbench_elf.cpp`, which takes the benchmark ELF as `argv[1]` and falls back to a bare filename if no argument is given.
+Each testbench takes the benchmark ELF as `argv[1]` and falls back to a bare
+filename if no argument is given. From the command line that argument is
+`csim.argv`:
+
+```bash
+cd Pipelined_Cycle_Optimized
+cp hls_config.cfg run.cfg
+echo "csim.argv=/abs/path/to/Benchmarks/rv32ui-p-benchmarks/vvadd.riscv" >> run.cfg
+vitis-run --mode hls --csim --config ./run.cfg --work_dir ./w
+```
+
+`hls_config.cfg` is written with a trailing newline so that appending a setting
+like this works. Without one the appended text joins the last line and is
+silently ignored — and if the line it joins is `syn.file`, the core is never
+compiled and every symbol in it comes back undefined.
 
 **C/RTL cosimulation runs in a different working directory than C-simulation**, so a relative path that resolves during C-sim can fail during cosim. Pass an **absolute path** as the C-sim program argument so both steps behave the same:
 
 ```
-I:/path/to/Vitis_Core_Repo/Benchmarks/rv32ui-p-benchmarks/qsort.riscv
+I:/path/to/this-repo/Benchmarks/rv32ui-p-benchmarks/qsort.riscv
 ```
 
 The fallback filename compiled into the testbench is only a convenience for a quick C-sim run from the component directory; it is not expected to resolve under cosim.
@@ -164,64 +274,21 @@ Flow Navigator → **C/RTL COSIMULATION** → Run. This can take several minutes
 
 ## Results
 
-These figures are from **RTL simulation of the KCU116 SoC** — the generated
-Verilog for each core, wired to the same 256 KB single-cycle on-chip memory and
-measured by the same free-running cycle counter, gated from the first
-instruction fetch to the HTIF `tohost` write. Both cores run byte-identical
-binaries, so the only variable is the core.
+See [`RESULTS.md`](RESULTS.md). The short version, from **hardware** on the
+KCU116 (42 runs across two lab sessions, all as expected):
 
-Cycles and instructions are **whole-program** (startup, kernel and verification),
-and divide directly to give CPI. Hardware measurement on the KCU116 is in
-progress; these will be replaced with measured numbers when it completes.
+| | cycle-opt. | **area-opt.** | Ibex |
+|---|---:|---:|---:|
+| LUT | 5,702 | **1,980** | 1,940 |
+| FF | 3,004 | 1,595 | **702** |
+| F<sub>max</sub> | 226 MHz | 250 MHz | 242 MHz |
+| suite cycles @ 100 MHz | **842,339** | 924,428 | 1,086,465 |
+| suite time @ own F<sub>max</sub> | 3.727 ms | **3.698 ms** | 4.490 ms |
+| CoreMark/MHz | **0.971** | 0.911 | 0.915 |
+| dhrystone CPI | **1.274** | 1.432 | 1.43–1.75 |
 
-### `Pipelined_Style_Core/src/pipelined_core.cpp` — structural pipeline, on-chip memory
-
-| Benchmark | Total Cycles | # Instructions | RTL CPI |
-|-----------|-------------:|---------------:|--------:|
-| VVADD     |        8,885 |          3,971 |    2.24 |
-| MEDIAN    |       15,539 |          6,303 |    2.47 |
-| TOWERS    |        9,241 |          4,126 |    2.24 |
-| MULTIPLY  |       55,301 |         21,463 |    2.58 |
-| MEMCPY    |       64,309 |         29,622 |    2.17 |
-| QSORT     |      361,255 |        134,820 |    2.68 |
-| RSORT     |      409,013 |        190,640 |    2.15 |
-| DHRYSTONE |      761,143 |        298,751 |    2.55 |
-
-Synthesised initiation interval: **II = 2**. One loop iteration of this core is
-one *modeled processor cycle*, so II is real FPGA clocks per modeled cycle and
-the measured CPI (2.15–2.68) is II multiplied by the design's own cycles per
-instruction.
-
-### `Algorithmic_Style_Core/src/algorithmic_core.cpp` — behavioural, on-chip memory
-
-| Benchmark | Total Cycles | # Instructions | RTL CPI |
-|-----------|-------------:|---------------:|--------:|
-| VVADD     |       27,787 |          3,970 |    7.00 |
-| MEDIAN    |       44,111 |          6,302 |    7.00 |
-| TOWERS    |       28,872 |          4,125 |    7.00 |
-| MULTIPLY  |      150,231 |         21,462 |    7.00 |
-| MEMCPY    |      207,344 |         29,621 |    7.00 |
-| QSORT     |      943,730 |        134,819 |    7.00 |
-| RSORT     |    1,334,470 |        190,639 |    7.00 |
-| DHRYSTONE |    2,091,261 |        298,752 |    7.00 |
-
-Synthesised initiation interval: **II = 7**. Here one loop iteration retires one
-*instruction*, so II is cycles per instruction directly — which is why the
-measured CPI is exactly 7.00 on every benchmark, with no variance. Nothing
-stalls; the recurrence through the register file and memory sets the rate.
-
-### Reading the two together
-
-The structural core is **2.6x–3.3x faster** than the behavioural one on identical
-binaries. That gap is the cost of letting the scheduler infer a pipeline from
-straight-line behavioural code instead of declaring the pipeline registers,
-forwarding paths and hazard logic explicitly — and it is the measurement the
-behavioural core exists to provide.
-
-Note the two II values are **not directly comparable**, because a loop iteration
-means different things in each: a modeled cycle in the structural core, a retired
-instruction in the behavioural one. The CPI column is the like-for-like figure.
-
-Earlier results for the AXI/DRAM memory back ends, and for the pre-improvement
-versions of both cores, are kept in [`RESULTS_ARCHIVE.md`](RESULTS_ARCHIVE.md).
-Those sources are no longer in this repository.
+The cycle-optimized core uses **22.5% fewer cycles** than Ibex at a shared clock
+and finishes the suite **17.0% faster**, at about 2.9× the LUTs. The
+area-optimized core is **18% faster than Ibex on the suite at essentially the
+same area** (1,980 LUT against 1,940) — but with 2.3× the flip-flops, and at
+parity rather than ahead on CoreMark per cycle. `RESULTS.md` states both sides.

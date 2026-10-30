@@ -12,48 +12,74 @@
 .impl/
 .runs/
 .gen/
+.hw/
 xsim.dir/
 
-# HLS generated run-output folders (component-named subfolders
-# created by v++/vitis_hls, e.g. Algorithmic_Style_Core/Algorithmic_Style_Core/)
+# HLS run-output folders: vitis_hls creates a subfolder named after the
+# component, e.g. Pipelined_Cycle_Optimized/Pipelined_Cycle_Optimized/
 */Algorithmic_Style_Core/
-*/Pipelined_Style_Core/
+*/Pipelined_Cycle_Optimized/
 **/hls/
 
-# Vitis Unified IDE workspace state (local to each machine/install --
-# regenerates automatically when the folder is opened as a workspace)
+# Vivado build output (bitstreams and reports are not tracked -- they are
+# rebuilt from source, and a bitstream is not reviewable)
+hw/build/
+Ibex_Reference/build*/
+
+# Generality study run output: one work tree per variant, plus the per-run
+# transcripts run.sh and run_all.sh leave behind. The configs that define the
+# matrix ARE tracked; what a run produces is not.
+Generality/*/build_*/
+Generality/logs/
+Generality/*/out_*.txt
+Generality/*/progress_*.txt
+
+# The upstream Ibex core is cloned, not vendored. See Ibex_Reference/README.md.
+Ibex_Reference/ibex/
+
+# Vitis Unified IDE workspace state (local to each machine; regenerates
+# when the folder is opened as a workspace)
 _ide/
 
 # ------------------------------------------------------------
-# Vitis / Vivado logs and runtime files
+# Logs and runtime files
 # ------------------------------------------------------------
 *.log
 *.jou
 *.str
 *.wdb
 *.wcfg
+*.pb
+*.idx
 dfx_runtime.txt
 compile_commands.json
-*.idx
+vitis-comp.json
+component.xml
 .vitisWorkspace.json
+hs_err_pid*.dmp
+hs_err_pid*.log
 
 # ------------------------------------------------------------
-# Backups / old files (we keep exactly one current copy in git)
+# Backups and superseded copies -- exactly one current copy is tracked
 # ------------------------------------------------------------
+*.bak
+*.orig
+*~
+*.pre*
 Backups/
 Legacy Testbenches/
-Image_simulation_legacy/
 
 # ------------------------------------------------------------
-# Compiled binaries / objects (not the benchmark test binaries,
-# which are intentionally tracked under Benchmarks/)
+# Compiled objects. The benchmark test binaries under Benchmarks/ are
+# intentionally tracked and are not matched by these patterns.
 # ------------------------------------------------------------
-*.exe
 *.o
 *.obj
+*.exe
+*.map
 
 # ------------------------------------------------------------
-# OS / IDE junk
+# OS / editor junk
 # ------------------------------------------------------------
 .DS_Store
 Thumbs.db

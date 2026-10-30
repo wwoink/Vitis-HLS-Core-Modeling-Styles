@@ -643,7 +643,12 @@ void riscv_step(volatile uint32_t* imem, volatile uint32_t* dmem,
     #pragma HLS INTERFACE s_axilite port=dtb_addr      bundle=control
     #pragma HLS INTERFACE s_axilite port=return        bundle=control
     #pragma HLS INTERFACE ap_none   port=start
-    #pragma HLS BIND_STORAGE variable=regfile type=ram_2p impl=lutram
+    // Register file implementation must match the pipelined core's, or the
+    // comparison between the two modeling styles is confounded by storage
+    // choice rather than measuring the styles themselves. Fully partitioned
+    // flip-flops rather than a 2-port LUTRAM: measured 2026-08-27, this alone
+    // moves INSTRUCTION_LOOP from II=7 to II=4, so it is not a neutral detail.
+    #pragma HLS ARRAY_PARTITION variable=regfile type=complete dim=1
 
     WAIT_FOR_START: while (!start) {
         #pragma HLS PIPELINE II=1

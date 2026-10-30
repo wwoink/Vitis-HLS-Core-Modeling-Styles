@@ -1,2 +1,18 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Benchmark images and ELF binaries are tracked on purpose. Mark them binary
+# explicitly so no end-of-line conversion can ever touch them -- a normalized
+# byte inside a .riscv or .bin is a corrupted benchmark that still looks fine
+# in a diff.
+*.bin   binary
+*.riscv binary
+*.elf   binary
+*.bit   binary
+*.mem   -text
+
+# The riscv-tests ISA binaries have no extension at all. Match them by name,
+# then put the disassembly listings back to text so they stay diffable (the
+# last matching rule wins).
+Benchmarks/rv32ui-p/rv32ui-p-* binary
+*.dump  text
