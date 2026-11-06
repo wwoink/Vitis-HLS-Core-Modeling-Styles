@@ -10,9 +10,11 @@ Before this folder was considered ready:
   *its own* published hardware cycle counts exactly, offset by a constant +2. See
   the cross-check table in [`RESULTS.md`](RESULTS.md).
 - **`Generality/` runs too, from a copy with no absolute paths left in it.** AES
-  passes the FIPS-197 C.1 known-answer vector in both description styles and in
-  both modes; RSA passes in the behavioural, behavioural-inner and explicit-mem
-  styles. Both Python model checkers reproduce their transition counts, and
+  passes the FIPS-197 C.1 known-answer vector in all seven description variants
+  and in both modes, and every variant also reproduces the behavioural
+  all-block checksum for its mode — a stronger check, since C.1 alone only
+  exercises block 0, which with a zero IV is identical in ECB and CBC. RSA
+  passes in the behavioural, behavioural-inner and explicit-mem styles. Both Python model checkers reproduce their transition counts, and
   re-running the two config generators reproduces all 67 RSA configs
   byte-for-byte.
 - Each core source is **byte-identical** to the research tree it came from.
@@ -46,7 +48,7 @@ separate columns, and neither dominates.
 | `Pipelined_Cycle_Optimized/src/pipelined_core_ii2_wordport.cpp` | The earlier word-port `II = 2` revision, core ID `0xC0DE0001`, kept because the paper describes the progression. |
 | `Algorithmic_Style_Core/src/algorithmic_core.cpp` | The behavioural baseline, core ID `0xC0DE0002`. |
 | `Ibex_Reference/rtl/` | The SoC wrapper written for this project. |
-| `Generality/crypto/` | AES-128, ECB and CBC, written both ways. The design that shows the method's split: a loss on ECB, a win on CBC. |
+| `Generality/crypto/` | AES-128, ECB and CBC, in seven descriptions sharing one round function: behavioural, the folded explicit baseline, three transition-count variants, and the pipelined point with its measured negative. The design that shows the method's split — a win on CBC, and on ECB a loss while folded, parity once not. |
 | `Generality/rsa/` | RSA private-key modular exponentiation, written both ways, 55 measured configurations. **A negative result**, and the one the rule predicted in advance. |
 
 The `Generality/` configs and drivers in the research tree hardcode absolute

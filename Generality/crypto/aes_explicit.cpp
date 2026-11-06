@@ -5,8 +5,8 @@
 // cipher does the same work; what changes is that a modeled transition now
 // contains one round instead of ten, so the recurrence is one round deep.
 //
-// The architectural price is the familiar one: a block now takes eleven
-// transitions instead of one.
+// The architectural price is the familiar one: a block now takes twelve
+// transitions instead of one: a load, ten rounds, and a store.
 #include "aes_common.h"
 
 #define MAX_STEPS (NBLOCKS * (NROUNDS + 2))

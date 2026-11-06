@@ -13,7 +13,7 @@ against each other with the same testbench and the same part
 
 | Directory | Design | Verdict for the method |
 |---|---|---|
-| `crypto/` | AES-128, ECB and CBC | **Splits on the recurrence.** A clear loss on ECB, a clear win on CBC. |
+| `crypto/` | AES-128, ECB and CBC | **Splits on the recurrence.** A clear win on CBC; on ECB a loss while the description stays folded, and parity once it does not. |
 | `rsa/` | RSA private-key modular exponentiation (Montgomery ladder over CIOS) | **A loss**, and the rule predicted it. |
 
 ## The rule these produced
@@ -35,38 +35,94 @@ prediction about RSA before the RSA runs happened.
 
 ## AES-128
 
-256 blocks, one key schedule, measured on `BLOCK_LOOP` (behavioural) and
-`STEP_LOOP` (explicit, 12 steps per block).
+256 blocks, one key schedule. **Seven descriptions of the same cipher**, each
+including `aes_common.h`, so `aes_round()` and `aes_key_next()` are shared and
+the only variable between them is where the cycle boundary falls and how much
+state crosses it.
 
-| | behavioural | explicit | |
-|---|---:|---:|---|
-| **ECB** — II | 1 | 1 | |
-| ECB — cycles | **267** | 3,074 | behavioural **11.5× fewer** |
-| ECB — LUT / FF / BRAM | 9,257 / 2,264 / 212 | **2,616 / 1,134 / 26** | explicit 3.5× / 2.0× / 8.2× smaller |
-| **CBC** — II | **10** | **1** | |
-| CBC — cycles | 2,562 | 3,073 | behavioural 1.2× fewer |
-| CBC — LUT / FF / BRAM | 9,133 / 1,656 / 36 | **2,794 / 1,039 / 26** | explicit 3.3× smaller |
+| source | transitions per block | what changed |
+|---|---|---|
+| `aes_behavioral.cpp` | — | one block per iteration, ten rounds unrolled inside it |
+| `aes_explicit.cpp` | 12 | the folded baseline: a load transition, ten rounds, a store transition |
+| `aes_explicit2.cpp` | 11 | load folded into round 1 |
+| `aes_explicit3.cpp` | 10 | store folded into round 10 as well |
+| `aes_explicit4.cpp` | 10 | the same two folds rotated onto round 10, the cheapest round |
+| `aes_explicit5.cpp` | 1 | eleven blocks in flight — the pipelined point (ECB only) |
+| `aes_explicit5u.cpp` | 1 | as above, key-schedule prologue unrolled: it buys 15 cycles for 650 LUT |
 
-**These are HLS estimates, not post-route measurements.** Treat them as ordering
-hints only — elsewhere in this project an HLS area estimate reversed a post-route
-ordering, not merely its magnitude. Only the cycle counts and the II values are
-exact.
+All numbers below are **post-route** (`AreaReport` and `CP_ROUTE` from
+`export_impl.xml`), at a 2.5 ns target with timing met in every configuration.
+Cycles are whole-function latency, so each variant is charged its own prologue
+and pipeline drain. Every variant passes FIPS-197 Appendix C.1 **and** reproduces
+the behavioural all-block checksum in its mode.
 
-**Read the II row, not the cycle row.** Adding CBC chaining costs the
-behavioural cipher a factor of **9.22×** in cycles (267 → 2,562) and its `II`
-collapses from 1 to 10, because the recurrence makes the scheduler serialise what
-it had been overlapping across blocks. It costs the explicit design **nothing**:
-3,074 → 3,073 cycles, `II = 1` throughout, because that design never relied on
-inter-block overlap in the first place.
+| ECB | II | cycles | CP (ns) | LUT | FF | time |
+|---|---|---:|---:|---:|---:|---:|
+| behavioural | 1 | **297** | **2.180** | 4,359 | 4,565 | **647 ns** |
+| explicit | 1 | 3,093 | 2.267 | 3,764 | **1,262** | 7,012 ns |
+| explicit2 | 1 | 2,838 | 2.253 | 2,977 | 1,459 | 6,394 ns |
+| explicit3 | 1 | 2,582 | 2.200 | 3,056 | 1,490 | 5,680 ns |
+| explicit4 | 1 | 2,581 | 2.293 | **2,805** | 1,484 | 5,918 ns |
+| explicit5 | 1 | 342 | 2.228 | 4,359 | 3,913 | 762 ns |
+| explicit5u | 1 | 327 | 2.258 | 5,009 | 3,490 | 738 ns |
 
-So AES is an honest split, and the paper should present it that way:
+| CBC | II | cycles | CP (ns) | LUT | FF | time |
+|---|---|---:|---:|---:|---:|---:|
+| behavioural | **10** | 2,582 | 2.408 | 4,497 | 1,909 | 6,217 ns |
+| explicit | 1 | 3,092 | **2.178** | **2,616** | **1,200** | 6,734 ns |
+| explicit2 | 1 | 2,837 | 2.228 | 3,030 | 1,547 | 6,321 ns |
+| explicit3 | 1 | 2,581 | 2.215 | 3,263 | 1,741 | **5,717 ns** |
+| explicit4 | 1 | 2,581 | 2.259 | 2,874 | 1,495 | 5,830 ns |
 
-- **ECB is a loss for the method.** With no recurrence, the scheduler pipelines
-  whole blocks and wins 11.5× on cycles. Writing it explicitly throws that away.
-- **CBC is the win.** The explicit design is immune to the recurrence that costs
-  the behavioural one an order of magnitude, and it is 3.3× smaller. Even where
-  the behavioural version is still slightly ahead on raw cycles, it is far behind
-  on area-delay product.
+**Read the II row, not the cycle row.** Adding CBC chaining collapses the
+behavioural cipher's `II` from 1 to 10, because `prev[16]` — the only array it
+declares outside the loop — is written at the end of one iteration and read at
+the start of the next, with the whole ten-round chain between them. It costs the
+explicit design **nothing**: `II = 1` in both modes, 3,093 → 3,092 cycles,
+because that design never relied on inter-block overlap.
+
+Three results worth stating precisely:
+
+- **CBC is the win, and at ten transitions it wins both axes.** `explicit3` is
+  0.92× the behavioural time and 0.73× its area simultaneously; `explicit4`
+  trades a little time for more area and takes the best area-delay product,
+  0.60× behavioural. The twelve-transition baseline is the smallest design
+  outright at 2,616 LUT. That the style offers a *dial* across that range is
+  itself the argument for it — the behavioural version has no equivalent knob,
+  because its `II` is whatever the recurrence dictates.
+- **The folded ECB loss measured a choice, not a ceiling.** It is a loss of
+  10.8× only while the description holds one block of round state.
+  `aes_explicit5.cpp` holds eleven, advancing a ten-stage pipeline every
+  transition, and lands at **exactly equal LUT count** (4,359 both sides) with
+  14% fewer flip-flops and a clock 2.2% slower — reducing the gap to 1.18× on
+  this 256-block run and ~1.02× asymptotically, since both arms are `II = 1`.
+  Call that parity, not a win; its value is in what it rules out.
+- **The behavioural arm is not naive about folding.** Between ECB and CBC its
+  own BRAM falls 101 → 6 and its flip-flops 4,565 → 1,909, because at `II = 10`
+  only one round is live per cycle. The distinction is that the explicit
+  description folds at a granularity the designer chooses while keeping
+  `II = 1`, not that the tool fails to fold.
+
+**On area estimates.** The HLS estimates that an earlier revision of this file
+quoted were wrong by about 2.5× and, four separate times in this study, named
+the wrong resource or reversed a post-route ordering. The most recent instance:
+unrolling the key-schedule prologue was predicted to cost 80 extra BRAM18s and
+post-route cost 650 LUTs and two BRAMs instead. Only post-route numbers appear
+above. [`results.csv`](results.csv) carries both families side by side, in
+columns named `est_*` and `pr_*`, so the gap can be inspected rather than taken
+on trust; quote the `pr_*` columns.
+
+`explicit5u` is kept because the trade it measures is a real one and not
+obviously bad in advance: unrolling the prologue removes 15 of the 30 cycles the
+key schedule costs, which is 3.1% of whole-function time, and pays 14.9% more
+LUTs for it — 11.4% worse on area-delay product. It is a loss on the axis this
+study cares about, not on every axis.
+
+**BRAM is deliberately omitted from the tables.** Allocation across these builds
+ranges from 2 to 101 for designs that all read one 256-byte substitution table,
+and the variation among the explicit variants is not yet explained. The one
+BRAM figure that *is* understood is behavioural ECB's 101: ten unrolled rounds ×
+16 bytes = 160 concurrent S-box reads ÷ 2 ports per BRAM18.
 
 The clock sweeps (`_ck2p5` … `_ck8`) exist because the schedule depends on the
 target: the behavioural ECB design trades flip-flops for depth as the target
@@ -133,7 +189,13 @@ are selected entirely by `-D` flags in those configs (`CBC_MODE`, `KEY_BITS`,
 Set `VITIS_BIN` if Vitis is not at `C:/Xilinx/2025.1/Vitis/bin`.
 
 `collect.py` writes `results.csv` from every `build_*` directory;
-`rsa/collect_rsa.py` writes `rsa/results_rsa.csv`. The RSA configs are
+`rsa/collect_rsa.py` writes `rsa/results_rsa.csv`. Both report latency twice —
+`loop_cycles` for the main loop alone and `func_cycles` for the whole function,
+which is what the tables above quote, since it charges each variant for its own
+prologue and drain. `collect.py` picks that main loop **by name**: the first
+loop row in a synthesis report is often a prologue, and for `explicit5` it is
+`KEY_SCHEDULE`, whose `II` of 10 would otherwise be published as that design's
+initiation interval. The RSA configs are
 generated — run `py -3 rsa/gen_cfgs.py` and `py -3 rsa/gen_cfgs_mem.py` to
 rewrite them rather than editing 67 files by hand.
 
