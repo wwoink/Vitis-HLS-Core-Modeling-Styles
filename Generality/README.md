@@ -13,7 +13,7 @@ against each other with the same testbench and the same part
 
 | Directory | Design | Verdict for the method |
 |---|---|---|
-| `crypto/` | AES-128, ECB and CBC | **Splits on the recurrence.** A clear win on CBC; on ECB a loss while the description stays folded, and parity once it does not. |
+| `crypto/` | AES-128 encryption, ECB and CBC | **Splits on the recurrence.** A clear win on CBC; on ECB a loss while the description stays folded, and parity once it does not. |
 | `rsa/` | RSA private-key modular exponentiation (Montgomery ladder over CIOS) | **A loss**, and the rule predicted it. |
 
 ## The rule these produced
@@ -33,7 +33,26 @@ arbiter's `II` was wrong — it raised the critical path instead — and correct
 it produced the port-bound experiment. It then made a *correct negative*
 prediction about RSA before the RSA runs happened.
 
-## AES-128
+## AES-128 encryption
+
+**Encryption only**, in both modes: the sources carry the forward S-box, an
+`xtime` that multiplies by 2, and a key schedule that ascends from round key
+*r*−1 to *r*. There is no inverse S-box, no ×9/×11/×13/×14 for InvMixColumns
+and no reverse key schedule.
+
+That is deliberate, and it is worth stating why, because CBC carries the result
+below. **CBC decryption has no serial recurrence**: `P_i = D(C_i) XOR C_{i-1}`
+depends on the previous *ciphertext* block, which is already in memory, not on
+the previous block's result. So a behavioural CBC *decryption* would pipeline at
+`II = 1` and the explicit description would have nothing to win. CBC
+*encryption* is serial by construction -- no description of it can be
+parallelised, and it is the direction that cannot be avoided in use.
+
+This does not narrow the claim, because the **ECB column is already that
+control**: it is the no-recurrence case, and there the behavioural arm wins
+outright and is only matched at `explicit5`. CBC decryption would land in the
+same regime. Both halves of the rule are therefore measured here -- recurrence
+present, the method pays; recurrence absent, it does not.
 
 256 blocks, one key schedule. **Seven descriptions of the same cipher**, each
 including `aes_common.h`, so `aes_round()` and `aes_key_next()` are shared and
@@ -125,9 +144,25 @@ BRAM figure that *is* understood is behavioural ECB's 101: ten unrolled rounds �
 16 bytes = 160 concurrent S-box reads ÷ 2 ports per BRAM18.
 
 The clock sweeps (`_ck2p5` … `_ck8`) exist because the schedule depends on the
-target: the behavioural ECB design trades flip-flops for depth as the target
-tightens (2,264 FF at 5 ns up to 7,182 FF at 2.5 ns, with identical cycle
-counts). That is the same "clock target is an area knob" effect the cores show.
+target. Both ends of the behavioural ECB sweep are now placed and routed, and
+the target turns out to move three resources at once with the source, `II` and
+cycle count essentially fixed (297 vs 286 cycles):
+
+| behavioural ECB | depth | LUT | FF | BRAM | routed CP |
+|---|---:|---:|---:|---:|---:|
+| 5 ns target | 13 | 8,369 | 2,962 | 26 | 2.818 ns |
+| 2.5 ns target | 24 | **4,359** | 4,565 | 101 | 2.180 ns |
+
+Tightening the target costs 1,603 flip-flops, which is the "clock target is an
+area knob" effect the cores show -- a deeper schedule duplicates more live
+values. But it also **halves the LUTs**, because the tool moves the S-box tables
+out of fabric and into block RAM (26 → 101 BRAM18). The knob is not single-axis:
+in a design with lookup tables it also governs storage binding.
+
+This is the clearest instance of why only post-route numbers appear here. The
+estimates put LUT at 9,257 (5 ns) and 10,761 (2.5 ns) -- *rising* as the target
+tightens, the opposite of the measured direction -- and report 212 BRAM at both
+targets, modelling none of the rebinding that drives the result.
 
 ## RSA
 
